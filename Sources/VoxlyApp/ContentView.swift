@@ -106,16 +106,241 @@ struct ModeEditor: View {
 
 struct Field<Content: View>: View { let label: String; @ViewBuilder let content: Content; var body: some View { VStack(alignment: .leading, spacing: 7) { Text(label.uppercased()).font(.system(size: 10, weight: .semibold)).tracking(0.8).foregroundStyle(VoxlyColor.muted); content.textFieldStyle(.plain).padding(10).background(VoxlyColor.inset, in: RoundedRectangle(cornerRadius: 7)).overlay(RoundedRectangle(cornerRadius: 7).stroke(VoxlyColor.line)) } } }
 
+/// Pure, deterministic history presentation logic kept apart from the views so it can be
+/// unit tested without SwiftUI or the real clock. Never reads `Date()` itself.
+enum HistoryPresentation {
+    static func filteredEntries(_ entries: [HistoryEntry], query: String) -> [HistoryEntry] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return entries }
+        return entries.filter {
+            $0.finalText.localizedCaseInsensitiveContains(trimmed) || $0.rawText.localizedCaseInsensitiveContains(trimmed)
+        }
+    }
+
+    /// Buckets by calendar day and sorts groups and entries newest-first, regardless of input order.
+    static func groupedByDay(_ entries: [HistoryEntry], calendar: Calendar = .current) -> [HistoryDayGroup] {
+        let buckets = Dictionary(grouping: entries) { calendar.startOfDay(for: $0.createdAt) }
+        return buckets.keys.sorted(by: >).map { day in
+            let sorted = (buckets[day] ?? []).sorted { $0.createdAt > $1.createdAt }
+            return HistoryDayGroup(day: day, entries: sorted)
+        }
+    }
+
+    /// "Today"/"Yesterday" relative to the injected `now`, otherwise a locale-aware date.
+    static func dayHeaderTitle(for day: Date, now: Date, calendar: Calendar = .current) -> String {
+        if calendar.isDate(day, inSameDayAs: now) { return "Today" }
+        let startOfNow = calendar.startOfDay(for: now)
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: startOfNow), calendar.isDate(day, inSameDayAs: yesterday) {
+            return "Yesterday"
+        }
+        return day.formatted(.dateTime.day().month().year())
+    }
+}
+
+/// Identity is the calendar day itself, not a localized header string, so re-localization never breaks diffing.
+struct HistoryDayGroup: Identifiable {
+    let day: Date
+    let entries: [HistoryEntry]
+    var id: Date { day }
+}
+
 struct HistoryView: View {
     @ObservedObject var store: VoxlyStore
     @State private var query = ""
-    var entries: [HistoryEntry] { query.isEmpty ? store.history : store.history.filter { $0.finalText.localizedCaseInsensitiveContains(query) || $0.rawText.localizedCaseInsensitiveContains(query) } }
-    var body: some View { VStack(alignment: .leading, spacing: 20) { HStack { VStack(alignment: .leading, spacing: 3) { Text("Local history").font(.title2.weight(.semibold)); Text("Text only. Audio is never preserved.").font(.caption).foregroundStyle(VoxlyColor.muted) }; Spacer(); if !store.history.isEmpty { Button("Delete all", role: .destructive) { store.clearHistory() } } }.padding(.horizontal, 28).padding(.top, 25)
-        TextField("Search text", text: $query).textFieldStyle(.plain).padding(10).background(VoxlyColor.inset, in: RoundedRectangle(cornerRadius: 7)).overlay(RoundedRectangle(cornerRadius: 7).stroke(VoxlyColor.line)).padding(.horizontal, 28)
-        if entries.isEmpty { Spacer(); ContentUnavailableView("No transcriptions", systemImage: "text.quote", description: Text("Local results appear here.")); Spacer() } else { List { ForEach(entries) { entry in HistoryRow(entry: entry, delete: { store.deleteHistory(entry) }) }.listRowBackground(VoxlyColor.base) }.scrollContentBackground(.hidden) }
-    } }
+    @State private var selectedEntry: HistoryEntry?
+    var groups: [HistoryDayGroup] { HistoryPresentation.groupedByDay(HistoryPresentation.filteredEntries(store.history, query: query)) }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Local history").font(.title2.weight(.semibold))
+                    Text("Text only. Audio is never preserved.").font(.caption).foregroundStyle(VoxlyColor.muted)
+                }
+                Spacer()
+                if !store.history.isEmpty { Button("Delete all", role: .destructive) { store.clearHistory() } }
+            }.padding(.horizontal, 28).padding(.top, 25)
+            TextField("Search text", text: $query).textFieldStyle(.plain).padding(10).background(VoxlyColor.inset, in: RoundedRectangle(cornerRadius: 7)).overlay(RoundedRectangle(cornerRadius: 7).stroke(VoxlyColor.line)).padding(.horizontal, 28)
+            if groups.isEmpty {
+                Spacer()
+                if store.history.isEmpty {
+                    ContentUnavailableView("No transcriptions", systemImage: "text.quote", description: Text("Local results appear here."))
+                } else {
+                    ContentUnavailableView {
+                        Label("No matches", systemImage: "magnifyingglass")
+                    } description: {
+                        Text("No history entries match \u{201C}\(query)\u{201D}.")
+                    } actions: {
+                        Button("Clear search") { query = "" }
+                    }
+                }
+                Spacer()
+            } else {
+                let now = Date()
+                List {
+                    ForEach(groups) { group in
+                        Section(HistoryPresentation.dayHeaderTitle(for: group.day, now: now)) {
+                            ForEach(group.entries) { entry in
+                                HistoryRow(entry: entry, openDetail: { selectedEntry = entry }, delete: { store.deleteHistory(entry) })
+                            }.listRowBackground(VoxlyColor.base)
+                        }
+                    }
+                }.scrollContentBackground(.hidden)
+            }
+        }
+        .onChange(of: store.history.map(\.id)) { _, ids in
+            // Reconciles the open sheet if its entry was removed elsewhere (e.g. "Delete all").
+            if let current = selectedEntry?.id, !ids.contains(current) { selectedEntry = nil }
+        }
+        .sheet(item: $selectedEntry) { entry in
+            HistoryDetailView(entry: entry, delete: {
+                store.deleteHistory(entry)
+                selectedEntry = nil
+            })
+        }
+    }
 }
-struct HistoryRow: View { let entry: HistoryEntry; let delete: () -> Void; var body: some View { HStack(alignment: .top, spacing: 12) { Image(systemName: entry.insertion == .inserted ? "checkmark.circle.fill" : "doc.on.clipboard").foregroundStyle(entry.insertion == .inserted ? .green : .blue); VStack(alignment: .leading, spacing: 5) { Text(entry.finalText).lineLimit(2); HStack(spacing: 7) { Text(entry.mode); Text("·"); Text(entry.createdAt, format: .dateTime.day().month().hour().minute()); Text("·"); Text(entry.language.rawValue) }.font(.caption).foregroundStyle(VoxlyColor.muted) }; Spacer(); Button(action: delete) { Image(systemName: "trash").frame(width: 24, height: 24).contentShape(.rect) }.buttonStyle(.plain).foregroundStyle(VoxlyColor.muted).accessibilityLabel("Delete transcription") }.padding(.vertical, 7) } }
+
+struct HistoryRow: View {
+    let entry: HistoryEntry
+    let openDetail: () -> Void
+    let delete: () -> Void
+
+    /// Icon, color, and spoken status per insertion outcome, kept together so visuals and VoiceOver can't drift apart.
+    private var statusPresentation: (icon: String, color: Color, status: String) {
+        switch entry.insertion {
+        case .inserted: ("checkmark.circle.fill", .green, "Inserted")
+        case .copied: ("doc.on.clipboard.fill", .blue, "Copied to clipboard")
+        case .failed: ("exclamationmark.triangle.fill", .orange, "Failed to insert")
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Button(action: openDetail) {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: statusPresentation.icon).foregroundStyle(statusPresentation.color)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(entry.finalText).lineLimit(2)
+                        HStack(spacing: 7) {
+                            Text(entry.mode); Text("-"); Text(entry.createdAt, format: .dateTime.day().month().hour().minute()); Text("-"); Text(entry.language.rawValue)
+                        }.font(.caption).foregroundStyle(VoxlyColor.muted)
+                    }
+                    Spacer(minLength: 0)
+                }.contentShape(.rect)
+            }.buttonStyle(.plain).accessibilityLabel("Open transcription details, \(statusPresentation.status)")
+            Button(action: delete) { Image(systemName: "trash").frame(width: 24, height: 24).contentShape(.rect) }
+                .buttonStyle(.plain).foregroundStyle(VoxlyColor.muted).accessibilityLabel("Delete transcription")
+        }.padding(.vertical, 7)
+    }
+}
+
+struct HistoryDetailView: View {
+    let entry: HistoryEntry
+    let delete: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmation: CopyFeedback?
+    @State private var confirmationTask: Task<Void, Never>?
+
+    enum CopyKind { case final, raw }
+
+    /// Which text was copied and whether the pasteboard actually accepted it, so the UI never claims success on failure.
+    enum CopyFeedback: Equatable {
+        case success(CopyKind)
+        case failure(CopyKind)
+
+        var kind: CopyKind {
+            switch self {
+            case .success(let kind), .failure(let kind): kind
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack {
+                Text("Transcription").font(.title2.weight(.semibold))
+                Spacer()
+                Button { dismiss() } label: { Image(systemName: "xmark.circle.fill").font(.title3) }
+                    .buttonStyle(.plain).foregroundStyle(VoxlyColor.muted).accessibilityLabel("Close")
+            }
+            HStack(spacing: 7) {
+                Text(entry.mode); Text("-"); Text(entry.createdAt, format: .dateTime.day().month().year().hour().minute().second()); Text("-"); Text(entry.language.rawValue); Text("-"); Text(insertionLabel)
+            }.font(.caption).foregroundStyle(VoxlyColor.muted)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    detailSection(title: "Final text", text: entry.finalText, kind: .final)
+                    detailSection(title: "Raw transcript", text: entry.rawText, kind: .raw)
+                }
+            }
+            HStack {
+                Spacer()
+                // Deletion is reported to the parent, which clears its selection and dismisses the sheet; no separate dismiss() here to avoid double-dismiss.
+                Button("Delete", role: .destructive, action: delete).accessibilityLabel("Delete transcription")
+            }
+        }
+        .padding(24)
+        .frame(minWidth: 480, minHeight: 420)
+        .onDisappear { confirmationTask?.cancel() }
+    }
+
+    private var insertionLabel: String {
+        switch entry.insertion {
+        case .inserted: "Inserted"
+        case .copied: "Copied"
+        case .failed: "Failed to insert"
+        }
+    }
+
+    private func feedback(for kind: CopyKind) -> CopyFeedback? {
+        confirmation?.kind == kind ? confirmation : nil
+    }
+
+    private func copyLabel(for feedback: CopyFeedback?, kind: CopyKind) -> String {
+        switch feedback {
+        case .success: "Copied"
+        case .failure: "Copy failed"
+        case nil: kind == .final ? "Copy final text" : "Copy raw transcript"
+        }
+    }
+
+    private func copyIcon(for feedback: CopyFeedback?) -> String {
+        switch feedback {
+        case .success: "checkmark"
+        case .failure: "exclamationmark.triangle"
+        case nil: "doc.on.doc"
+        }
+    }
+
+    @ViewBuilder
+    private func detailSection(title: String, text: String, kind: CopyKind) -> some View {
+        let currentFeedback = feedback(for: kind)
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text(title.uppercased()).font(.system(size: 10, weight: .semibold)).tracking(0.8).foregroundStyle(VoxlyColor.muted)
+                Spacer()
+                Button { copy(text, as: kind) } label: {
+                    Label(copyLabel(for: currentFeedback, kind: kind), systemImage: copyIcon(for: currentFeedback))
+                }.buttonStyle(.plain).font(.caption).accessibilityLabel(copyLabel(for: currentFeedback, kind: kind))
+            }
+            Text(text).textSelection(.enabled).padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                .background(VoxlyColor.inset, in: RoundedRectangle(cornerRadius: 7))
+        }
+    }
+
+    /// Cancels any pending clear before starting a new one, so an old timer can never clear a newer confirmation.
+    /// Only reports success when the pasteboard actually accepted the string.
+    private func copy(_ text: String, as kind: CopyKind) {
+        NSPasteboard.general.clearContents()
+        let succeeded = NSPasteboard.general.setString(text, forType: .string)
+        confirmationTask?.cancel()
+        confirmation = succeeded ? .success(kind) : .failure(kind)
+        confirmationTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            if confirmation?.kind == kind { confirmation = nil }
+        }
+    }
+}
 
 struct DiagnosisView: View {
     @ObservedObject var store: VoxlyStore

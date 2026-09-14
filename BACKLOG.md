@@ -682,16 +682,11 @@ This is worth doing only if one of the approaches is actually cheap, so measure 
 
 Whichever wins, the replacement field is an enum of available models, not a free-text string.
 
-### Enhancement: history needs recovery and review actions
+### Insert a history entry again
 
-`HistoryView` can search and delete, and nothing else. `rawText` is stored on every entry and never displayed, so §5.2's requirement to keep the raw text "for audit" has no interface. For a dictation tool, "the paste went into the wrong window, let me get that text back" is a routine need with no answer today.
+History entries can now be opened in full and their final or raw text copied, but recovery still requires a manual paste. Reusing `TextInserter` directly from the main window is unsafe because opening Voxly changes focus, so the app can no longer infer the external target the user intended.
 
-Intended fix:
-
-- Per-row Copy for the final text, and Copy for the raw text.
-- "Insert again", reusing `TextInserter` against the current focus.
-- Expand a row to full text, with raw and final shown together — which is also the fastest way for a user to judge whether a mode's instructions are helping or hurting.
-- Group by day, since entries are timestamped and currently render as a flat list.
+Intended fix: add an explicit retargeting flow that asks the user to focus the destination before insertion, or retain the last external target only while it can be validated. Do not paste into a stale target or assume the currently focused element still belongs to the app that was active before Voxly opened.
 
 ### The trailing space should be per mode
 
