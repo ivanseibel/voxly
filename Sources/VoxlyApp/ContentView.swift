@@ -204,6 +204,36 @@ struct HistoryRow: View {
     let entry: HistoryEntry
     let openDetail: () -> Void
     let delete: () -> Void
+    @State private var copySucceeded: Bool?
+    @State private var copyResetTask: Task<Void, Never>?
+
+    private var copyIcon: String {
+        switch copySucceeded {
+        case true?: "checkmark"
+        case false?: "exclamationmark.triangle"
+        case nil: "doc.on.doc"
+        }
+    }
+
+    private var copyAccessibilityLabel: String {
+        switch copySucceeded {
+        case true?: "Copied"
+        case false?: "Copy failed"
+        case nil: "Copy final text"
+        }
+    }
+
+    /// Only reports success when the pasteboard actually accepted the string; a new copy cancels the pending reset.
+    private func copyFinalText() {
+        NSPasteboard.general.clearContents()
+        copySucceeded = NSPasteboard.general.setString(entry.finalText, forType: .string)
+        copyResetTask?.cancel()
+        copyResetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            copySucceeded = nil
+        }
+    }
 
     /// Icon, color, and spoken status per insertion outcome, kept together so visuals and VoiceOver can't drift apart.
     private var statusPresentation: (icon: String, color: Color, status: String) {
@@ -228,9 +258,12 @@ struct HistoryRow: View {
                     Spacer(minLength: 0)
                 }.contentShape(.rect)
             }.buttonStyle(.plain).accessibilityLabel("Open transcription details, \(statusPresentation.status)")
+            Button(action: copyFinalText) { Image(systemName: copyIcon).frame(width: 24, height: 24).contentShape(.rect) }
+                .buttonStyle(.borderless).foregroundStyle(VoxlyColor.muted).help("Copiar").accessibilityLabel(copyAccessibilityLabel)
             Button(action: delete) { Image(systemName: "trash").frame(width: 24, height: 24).contentShape(.rect) }
                 .buttonStyle(.plain).foregroundStyle(VoxlyColor.muted).accessibilityLabel("Delete transcription")
         }.padding(.vertical, 7)
+        .onDisappear { copyResetTask?.cancel() }
     }
 }
 
